@@ -1,0 +1,160 @@
+#!/usr/bin/env python3
+# pdfur - a chafa-style PDF viewer for kitty.
+#
+#   pdfur FILE.pdf
+#
+# Renders every page of a PDF down the terminal, one after another, so you
+# browse with normal scrollback. No event loop, no raw mode.
+#
+# Rasterization is delegated to poppler's `pdftoppm`; display is delegated to
+# kitty's own `icat` kitten. icat handles the graphics protocol, image sizing,
+# AND tmux passthrough correctly -- so this works inside tmux (provided tmux's
+# `allow-passthrough` is on) without any hand-rolled escape sequences.
+#
+# Dependencies: poppler-utils (pdftoppm) and kitty (for `icat`). No Rust, no
+# image library, no Pillow.
+#
+# Options:
+#   -r N / --dpi N   rasterization resolution (default 150)
+#   -h   / --help    this message
+
+import glob
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+DEFAULT_DPI = 150
+
+
+def main(argv):
+    path, dpi = parse_args(argv[1:])
+    if path is None:
+        return 2
+
+    if not os.path.isfile(path):
+        sys.stderr.write(f"pdfur: no such file: {path}\n")
+        return 1
+    if shutil.which("pdftoppm") is None:
+        sys.stderr.write("pdfur: poppler-utils not found (need `pdftoppm`)\n")
+        return 1
+
+    icat = find_icat()
+    if icat is None:
+        sys.stderr.write("pdfur: kitty not found (need `kitten icat` to display)\n")
+        return 1
+
+    try:
+        count = render_document(path, dpi, icat)
+    except RuntimeError as exc:
+        sys.stderr.write(f"pdfur: {exc}\n")
+        return 1
+
+    if count == 0:
+        sys.stderr.write("pdfur: document produced no pages\n")
+        return 1
+
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# args
+# ---------------------------------------------------------------------------
+
+
+def parse_args(args):
+    path = None
+    dpi = DEFAULT_DPI
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a in ("-h", "--help"):
+            usage(sys.stdout)
+            return None, dpi
+        elif a in ("-r", "--dpi"):
+            i += 1
+            if i >= len(args):
+                sys.stderr.write("pdfur: -r needs a value\n")
+                return None, dpi
+            try:
+                dpi = int(args[i])
+            except ValueError:
+                sys.stderr.write(f"pdfur: bad dpi: {args[i]}\n")
+                return None, dpi
+        elif a.startswith("-"):
+            sys.stderr.write(f"pdfur: unknown option: {a}\n")
+            usage(sys.stderr)
+            return None, dpi
+        else:
+            path = a
+        i += 1
+
+    if path is None:
+        usage(sys.stderr)
+    return path, dpi
+
+
+def usage(stream):
+    stream.write(
+        "usage: pdfur [-r DPI] FILE.pdf\n"
+        "  render every page of a PDF to the terminal (kitty graphics)\n"
+    )
+
+
+# ---------------------------------------------------------------------------
+# tools
+# ---------------------------------------------------------------------------
+
+
+def find_icat():
+    """Return the argv prefix that invokes kitty's icat kitten, or None."""
+    if shutil.which("kitten"):
+        return ["kitten", "icat"]
+    if shutil.which("kitty"):
+        return ["kitty", "+kitten", "icat"]
+    return None
+
+
+def page_number(name, ext):
+    m = re.search(r"-(\d+)\." + ext + r"$", name)
+    return int(m.group(1)) if m else 0
+
+
+def rasterize_pages(tmp, path, dpi):
+    """Render all pages to image files in `tmp`, returning sorted paths.
+
+    Prefers PNG (universally readable by icat); falls back to PPM for poppler
+    builds compiled without the `png` USE flag. Both invocations avoid the
+    page-range and -singlefile flags that some poppler builds reject.
+    """
+    prefix = os.path.join(tmp, "page")
+    last_err = ""
+    for extra, ext in ((["-png"], "png"), ([], "ppm")):
+        proc = subprocess.run(
+            ["pdftoppm", *extra, "-r", str(dpi), path, prefix],
+            capture_output=True,
+        )
+        produced = glob.glob(prefix + "*." + ext)
+        if produced:
+            return sorted(produced, key=lambda n: page_number(n, ext))
+        last_err = proc.stderr.decode(errors="replace").strip()
+    raise RuntimeError(last_err or "pdftoppm produced no output")
+
+
+def render_document(path, dpi, icat):
+    """Rasterize every page and display it inline via icat. Returns page count."""
+    with tempfile.TemporaryDirectory() as tmp:
+        pages = rasterize_pages(tmp, path, dpi)
+        for index, page in enumerate(pages, 1):
+            # icat inherits our stdout (the terminal) and emits the graphics
+            # escapes there; it handles sizing and tmux passthrough itself.
+            subprocess.run([*icat, "--align", "left", "--", page])
+            sys.stdout.write(f"\n  -- page {index}/{len(pages)} --\n\n")
+            sys.stdout.flush()
+        return len(pages)
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv))
